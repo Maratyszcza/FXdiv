@@ -19,8 +19,11 @@
 	#endif
 #endif
 
-#ifndef FXDIV_USE_INLINE_ASSEMBLY
+#if defined(FXDIV_USE_INLINE_ASSEMBLY)
+	#define FXDIV_USE_DIVQ_INLINE_ASSEMBLY FXDIV_USE_INLINE_ASSEMBLY
+#else
 	#define FXDIV_USE_INLINE_ASSEMBLY 0
+	#define FXDIV_USE_DIVQ_INLINE_ASSEMBLY 1
 #endif
 
 static inline uint64_t fxdiv_mulext_uint32_t(uint32_t a, uint32_t b) {
@@ -53,7 +56,7 @@ static inline uint64_t fxdiv_mulhi_uint64_t(uint64_t a, uint64_t b) {
 #elif defined(_MSC_VER) && defined(_M_X64)
 	return (uint64_t) __umulh((unsigned __int64) a, (unsigned __int64) b);
 #elif defined(__GNUC__) && defined(__SIZEOF_INT128__)
-	return (uint64_t) (((((unsigned __int128) a) * ((unsigned __int128) b))) >> 64);
+	return __extension__ (uint64_t) (((((unsigned __int128) a) * ((unsigned __int128) b))) >> 64);
 #else
 	const uint32_t a_lo = (uint32_t) a;
 	const uint32_t a_hi = (uint32_t) (a >> 32);
@@ -217,15 +220,19 @@ static inline struct fxdiv_divisor_uint64_t fxdiv_init_uint64_t(uint64_t d) {
 				l_minus_1 += 32;
 			}
 			const uint32_t nlz_d = ((uint8_t) l_minus_1 ^ UINT8_C(0x3F)) - d_is_power_of_2;
-		#elif defined(__GNUC__) && defined(__x86_64__) && FXDIV_USE_INLINE_ASSEMBLY
+		#elif defined(__GNUC__) && defined(__x86_64__) && !defined(_MSC_VER) && !defined(__CUDA_ARCH__) && \
+			!defined(__OPENCL_VERSION__) && FXDIV_USE_INLINE_ASSEMBLY
 			uint64_t l_minus_1;
 			__asm__("BSRQ %[d_minus_1], %[l_minus_1]"
 				: [l_minus_1] "=r" (l_minus_1)
 				: [d_minus_1] "r" (d - 1)
 				: "cc");
+		#elif defined(__GNUC__) && !defined(_MSC_VER) && !defined(__CUDA_ARCH__) && !defined(__OPENCL_VERSION__) && \
+			((defined(__x86_64__) && FXDIV_USE_DIVQ_INLINE_ASSEMBLY) || defined(__SIZEOF_INT128__))
+			const uint32_t l_minus_1 = 63 - (uint32_t) __builtin_clzll(d - 1);
 		#elif defined(__GNUC__)
-			const uint32_t l_minus_1 = 63 - __builtin_clzll(d - 1);
-			const uint32_t nlz_d = __builtin_clzll(d);
+			const uint32_t l_minus_1 = 63 - (uint32_t) __builtin_clzll(d - 1);
+			const uint32_t nlz_d = (uint32_t) __builtin_clzll(d);
 		#else
 			/* Based on Algorithm 2 from Hacker's delight */
 			const uint64_t d_minus_1 = d - 1;
@@ -262,23 +269,63 @@ static inline struct fxdiv_divisor_uint64_t fxdiv_init_uint64_t(uint64_t d) {
 			}
 			const uint32_t nlz_d = (l_minus_1 ^ UINT32_C(0x3F)) - d_is_power_of_2;
 		#endif
-		uint64_t u_hi = (UINT64_C(2) << (uint32_t) l_minus_1) - d;
-
 		/* Division of 128-bit number u_hi:UINT64_C(0) by 64-bit number d, 64-bit quotient output q */
-		#if defined(__GNUC__) && defined(__x86_64__) && FXDIV_USE_INLINE_ASSEMBLY
+		#if defined(__GNUC__) && defined(__x86_64__) && !defined(_MSC_VER) && !defined(__CUDA_ARCH__) && \
+			!defined(__OPENCL_VERSION__) && (FXDIV_USE_INLINE_ASSEMBLY || FXDIV_USE_DIVQ_INLINE_ASSEMBLY)
+			uint64_t u_hi = (UINT64_C(2) << (uint32_t) l_minus_1) - d;
 			uint64_t q;
-			__asm__("DIVQ %[d]"
-				: "=a" (q), "+d" (u_hi)
-				: [d] "r" (d), "a" (UINT64_C(0))
-				: "cc");
-		#elif 0 && defined(__GNUC__) && defined(__SIZEOF_INT128__)
-			/* GCC, Clang, and Intel Compiler fail to inline optimized implementation and call into support library for 128-bit division */
-			const uint64_t q = (uint64_t) (((unsigned __int128) u_hi << 64) / ((unsigned __int128) d));
+			#if defined(__SIZEOF_INT128__)
+				if (__builtin_constant_p(d) && d > 1) {
+					q = __extension__ (uint64_t) (((unsigned __int128) u_hi << 64) / ((unsigned __int128) d));
+				} else
+			#endif
+			{
+				/*
+				 * For all d >= 2, 2^l_minus_1 < d <= 2^(l_minus_1 + 1), so
+				 * 0 <= u_hi = 2^(l_minus_1 + 1) - d < d. Thus (u_hi * 2^64) / d < 2^64
+				 * always fits in uint64_t and DIVQ cannot raise #DE.
+				 */
+				__asm__("{divq %[d]|div %[d]}"
+					: "=a" (q), "+d" (u_hi)
+					: [d] "r" (d), "a" (UINT64_C(0))
+					: "cc");
+			}
+		#elif defined(__GNUC__) && defined(__SIZEOF_INT128__) && !defined(_MSC_VER) && !defined(__CUDA_ARCH__) && \
+			!defined(__OPENCL_VERSION__)
+			uint64_t q;
+			if (__builtin_constant_p(d) && d > 1) {
+				const uint64_t u_hi = (UINT64_C(2) << (uint32_t) l_minus_1) - d;
+				q = __extension__ (uint64_t) (((unsigned __int128) u_hi << 64) / ((unsigned __int128) d));
+			} else if ((d & (d - UINT64_C(1))) == 0) {
+				q = UINT64_C(0);
+			} else {
+				/*
+				 * For non-power-of-2 d >= 3, nlz(d) == nlz(d - 1) == 63 - l_minus_1,
+				 * so dn = d << nlz(d) lies in (2^63, 2^64) and
+				 * q = floor(((2^(l_minus_1 + 1) - d) * 2^64) / d) = floor((2^128 - 1) / dn) - 2^64.
+				 * Compute v2 = floor(2^96 / dn) with one 64-by-32 division and refine to 64 bits
+				 * with one Newton-Raphson step; the exact remainder check resolves the 1-ulp bound.
+				 */
+				const uint64_t dn = d << (63 - (uint32_t) l_minus_1);
+				const uint64_t d_hi = dn >> 32;
+				uint64_t v2 = UINT64_MAX / d_hi;
+				__extension__ unsigned __int128 p = (__extension__ (unsigned __int128) v2) * dn;
+				__extension__ const unsigned __int128 two96 = (__extension__ (unsigned __int128) 1) << 96;
+				while (p >= two96) {
+					p -= dn;
+					v2 -= 1;
+				}
+				const uint64_t r = (uint64_t) (UINT64_C(0) - (uint64_t) p);
+				q = (v2 << 32) + fxdiv_mulhi_uint64_t(v2, r);
+				q += (fxdiv_mulhi_uint64_t(q + UINT64_C(1), dn) < (uint64_t) (UINT64_C(0) - dn));
+			}
 		#elif (defined(_MSC_VER) && _MSC_VER >= 1920) && !defined(__clang__) && !defined(__INTEL_COMPILER) && defined(_M_X64)
+			const uint64_t u_hi = (UINT64_C(2) << (uint32_t) l_minus_1) - d;
 			unsigned __int64 remainder;
 			const uint64_t q = (uint64_t) _udiv128((unsigned __int64) u_hi, 0, (unsigned __int64) d, &remainder);
 		#else
 			/* Implementation based on code from Hacker's delight */
+			uint64_t u_hi = (UINT64_C(2) << (uint32_t) l_minus_1) - d;
 
 			/* Normalize divisor and shift divident left */
 			d <<= nlz_d;
@@ -421,5 +468,7 @@ static inline struct fxdiv_result_size_t fxdiv_divide_size_t(size_t n, const str
 	struct fxdiv_result_size_t result = { quotient, remainder };
 	return result;
 }
+
+#undef FXDIV_USE_DIVQ_INLINE_ASSEMBLY
 
 #endif /* FXDIV_H */
